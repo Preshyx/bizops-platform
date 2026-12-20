@@ -274,7 +274,82 @@ Coverage includes:
 | Entrypoint error `no such file or directory` | Line endings (CRLF vs LF) | Rebuild with `docker compose build backend`; Dockerfile runs `sed -i 's/\r$//' /app/entrypoint.sh` |
 | Verify API ↔ DB connectivity | `Invoke-RestMethod http://localhost:8000/health/database` | Should return `{"database":"connected"}` |
 
+## CI/CD Pipeline (GitHub Actions)
+
+Every `push` or `pull_request` targeting `master` (or manual `workflow_dispatch`) triggers the automated CI/CD workflow in [.github/workflows/ci.yml](.github/workflows/ci.yml).
+
+### CI/CD Architecture
+
+```mermaid
+flowchart LR
+    A["Push / PR to master"] --> B["Job 1: test\n(Python 3.12 + PostgreSQL 17\nAlembic + 19 pytest tests)"]
+    B --> C["Job 2: dependency-scan\n(pip-audit on requirements.txt)"]
+    B --> D["Job 3: docker\n(Buildx build + hygiene check\n+ Trivy image scan)"]
+    C --> E["Job 4: publish\n(Push to GHCR on master only)"]
+    D --> E
+```
+
+### Pipeline Stages
+
+| Job | Permissions | Steps Performed |
+| --- | --- | --- |
+| `test` | `contents: read` | Checkout code → Set up Python 3.12 with pip cache → Start `postgres:17` service → Install `backend/requirements.txt` → Run `alembic upgrade head` → Seed CI-only test user (`id=1`, placeholder hash) → Run `pytest backend/tests -v` (19 tests) |
+| `dependency-scan` | `contents: read` | Run `pip-audit` against `backend/requirements.txt` → Write summary table to Job Summary → Upload `pip-audit-report.json` artifact (14-day retention) |
+| `docker` | `contents: read` | Set up Docker Buildx → Build `backend/Dockerfile` (`context: .`, no secrets) → Verify non-root UID and absence of `/app/.env` → Scan image with `aquasecurity/trivy-action@v0.36.0` (`CRITICAL,HIGH,MEDIUM,LOW`) → Write severity table to Job Summary → Upload `trivy-image-report.json` artifact |
+| `publish` | `contents: read`, `packages: write` | Runs **only on `push` to `master`** after tests and scans finish → Logs into `ghcr.io` with `secrets.GITHUB_TOKEN` → Tags (`master`, `sha-<short>`, `latest`) and pushes `ghcr.io/<owner>/bizops-backend` |
+
+### Least-Privilege Permissions & Secrets
+
+- Default workflow permissions are explicitly restricted to `contents: read`.
+- Only the `publish` job requests `packages: write`, and it is blocked on pull requests so untrusted forks cannot publish images.
+- No `.env` file or production credentials are stored in GitHub Secrets or embedded in Docker images. The `test` job uses ephemeral CI-only database/JWT values scoped to the temporary runner service container.
+- Future deployment secrets (AWS OIDC role ARN, target region, ECR/RDS identifiers) should be added only when Step 7/8 deployment begins.
+
+### Container Registry (GHCR)
+
+- Image path: `ghcr.io/preshyx/bizops-backend`
+- Tags generated on `master`: `:master`, `:sha-<commit>`, `:latest`
+- Pull manually (once published and if package visibility allows):
+
+```powershell
+docker pull ghcr.io/preshyx/bizops-backend:latest
+```
+
+### Vulnerability Scanning
+
+- **Python dependencies (`pip-audit`):** Reports known advisories against `backend/requirements.txt` without blindly auto-upgrading packages. Findings appear as a table in the GitHub Actions **Summary** tab and as a downloadable JSON artifact (`pip-audit-report`).
+- **Docker image (`Trivy`):** Uses `aquasecurity/trivy-action@v0.36.0` (post-March 2026 hardened release) to scan OS packages and Python libraries for `CRITICAL`, `HIGH`, `MEDIUM`, and `LOW` CVEs. Findings appear in the step logs, Job Summary severity table, and `trivy-image-report` artifact.
+
+### Git Workflow
+
+1. Create a feature branch or make focused edits locally.
+2. Run local validation (`docker compose config --quiet` and `pytest backend\tests -v`).
+3. Confirm `.env` and Terraform state files are ignored (`git status`).
+4. Commit and push to GitHub (or open a pull request to `master`).
+5. Review the GitHub Actions run before proceeding.
+
+### Inspecting Pipeline Results & Diagnosing Failures
+
+1. Open **https://github.com/Preshyx/bizops-platform/actions** and click the latest workflow run.
+2. Review the **Summary** page for the `pip-audit` table and `Trivy` severity breakdown, and download JSON artifacts if needed.
+3. Click any failed job (`test`, `dependency-scan`, `docker`, or `publish`) to expand the failing step logs:
+   - **Migration/DB failure (`test`):** Check the `postgres` service startup step and `alembic upgrade head` output.
+   - **Test failure (`test`):** Review the `pytest -v` assertion output and verify the CI test user insert succeeded.
+   - **Docker build failure (`docker`):** Inspect the Buildx step log and confirm `.dockerignore` excludes `.venv`/`.env` without excluding `alembic.ini` or `backend/`.
+   - **GHCR permission failure (`publish`):** Confirm **Settings → Actions → General → Workflow permissions** allows packages write access for the repository.
+
+## Infrastructure as Code Preparation (Step 7 — Planning Only)
+
+No AWS resources are provisioned yet. Planning documents and Terraform scaffolding live under `infrastructure/terraform/`:
+
+- `infrastructure/terraform/README.md` — Terraform concepts guide, local vs. remote state explanation, and AWS security preparation.
+- `infrastructure/terraform/AWS_ARCHITECTURE_PLAN.md` — Proposed VPC, public/private subnets, routing, security groups, IAM least-privilege roles, compute/database options, monitoring, and cost considerations.
+- `infrastructure/terraform/` — Starter root configuration and `environments/dev/` + `modules/networking/` + `modules/security/` structure ready for review before any `terraform init` / `plan` / `apply`.
+
+> **Safety Note:** `terraform apply` must not be run until you review the architecture, authentication setup, and cost estimates.
+
 ## Roadmap & Next Steps
 
-- **Completed:** Containerisation, Alembic migrations, volume persistence, lifecycle verification, container security hardening, and operational documentation (Step 5).
-- **Next (Step 6):** CI/CD automation with **GitHub Actions** (linting, automated tests, dependency/image vulnerability scanning with `pip-audit` or Trivy, and container build checks).
+- **Completed:** Docker containerisation, security hardening, and documentation (Step 5); GitHub Actions CI/CD with Buildx, `pip-audit`, Trivy, and GHCR publishing workflow (Step 6).
+- **Prepared (Not Deployed):** Terraform project skeleton, concepts guide, and AWS architecture plan (Step 7).
+- **Next:** Push and verify the live GitHub Actions workflow run, review Step 7 architecture/cost decisions, and configure AWS IAM Identity Center / OIDC before provisioning any cloud infrastructure.
