@@ -1,0 +1,29 @@
+# Python cache and virtual environments
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+
+# Test and coverage artifacts
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Environment files and secrets (never copy into image)
+.env
+.env.*
+
+# Version control and editor metadata
+.git/
+.gitignore
+.vscode/
+.kilo/
+
+# Documentation and compose files
+README.md
+docker-compose.yml
+backend/docker.compose.yml
+backend/.dockerignore
+backend/Dockerfile
+backend/tests/

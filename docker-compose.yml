@@ -1,0 +1,72 @@
+# BizOps Platform - Docker Compose Configuration
+# Starts an isolated PostgreSQL database and the FastAPI backend.
+
+name: bizops-platform
+
+services:
+  db:
+    image: postgres:17
+    container_name: bizops_database
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    ports:
+      # Bind to localhost (127.0.0.1) so the database is not exposed on external network interfaces.
+      # Host port 5433 avoids conflicting with the existing Windows PostgreSQL installation on 5432.
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - bizops_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      # "$$" escapes "$" so Docker Compose passes the variable to the shell inside the container.
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  backend:
+    build:
+      context: .
+      dockerfile: backend/Dockerfile
+    image: bizops-backend:latest
+    container_name: bizops_backend
+    restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    read_only: true
+    tmpfs:
+      - /tmp
+    pids_limit: 100
+    ports:
+      # Bind to localhost (127.0.0.1) for local development access only.
+      - "127.0.0.1:8000:8000"
+    env_file:
+      - .env
+    environment:
+      # Inside Docker's network, the backend reaches PostgreSQL by service name "db" on port 5432.
+      POSTGRES_HOST: db
+      POSTGRES_PORT: 5432
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test:
+        [
+          "CMD",
+          "python",
+          "-c",
+          "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"
+        ]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+
+volumes:
+  bizops_postgres_data:
